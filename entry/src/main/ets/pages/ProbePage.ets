@@ -1,3 +1,4 @@
+import { exportLogs, hasIncident, saveIncident } from '../probe/DiagnosticLogs';
 import probe from 'libtransprobe.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { TapSdkBridge, SdkCall } from '../probe/TapSdkBridge';
@@ -187,6 +188,7 @@ struct ProbePage {
       this.stuckLoggedSerial = serial;
       hilog.warn(0x0000, 'TransProbe', 'FRAME_STUCK serial=%{public}s stuckMs=%{public}u frames=%{public}s restart=%{public}s',
         serial, health.stuckMs, String(health.frames), FRAME_STUCK_RESTART_ENABLED ? 'on' : 'off');
+      saveIncident('FRAME_STUCK', Date.now());
     }
     if (!FRAME_STUCK_RESTART_ENABLED) return;
     this.restartInProgress = true;
@@ -332,6 +334,23 @@ struct ProbePage {
   @State showFps: boolean = false;
   /* Result line shown to the right of the high-refresh button, so the outcome is visible next to it. */
   @State frameRateNote: string = '当前请求 120Hz';
+  @State logNote: string = '';
+  @State savingLog: boolean = false;
+  @State incidentAvailable: boolean = false;
+
+  private async saveLogs(incident: boolean): Promise<void> {
+    if (this.savingLog) return;
+    this.savingLog = true;
+    try {
+      this.logNote = await exportLogs(this.getUIContext().getHostContext() as common.UIAbilityContext, incident);
+    } catch (error) {
+      this.logNote = '导出失败，请检查保存位置和剩余空间。';
+    } finally {
+      this.savingLog = false;
+      this.incidentAvailable = hasIncident();
+    }
+  }
+
   @State jniTrace: boolean = false;
   /*
    * Touch shaping switches. v11 turns the three that touch the reported position back OFF by default.
@@ -636,6 +655,8 @@ struct ProbePage {
       this.sheetTitle = this.sdkTitle;
       this.sheetSubtitle = '';
     } else {
+      this.incidentAvailable = hasIncident();
+      this.logNote = '';
       this.sheetTitle = 'Phigros 选项';
       this.sheetSubtitle = '快速进行 2 次返回操作可打开此页面';
     }
@@ -1068,10 +1089,27 @@ struct ProbePage {
           .onChange((isOn: boolean) => {
             this.jniTrace = isOn;
             probe.setJniTrace(isOn);
+            probe.diagnosticCommand(isOn ? 'trace-on' : 'trace-off');
           })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
+
+      Text('自动保留运行日志和最近一次崩溃或卡死日志，各最多 5 MiB。清空会同时删除两者。')
+        .fontSize(12).fontColor('#A9B2C0').width('100%')
+      Row({ space: 8 }) {
+        Button('导出日志').fontSize(13).height(36)
+          .onClick(() => { this.saveLogs(false); })
+        Button('导出异常日志').fontSize(13).height(36).enabled(this.incidentAvailable)
+          .onClick(() => { this.saveLogs(true); })
+        Button('清空日志').fontSize(13).height(36).backgroundColor('#71383E')
+          .onClick(() => {
+            this.logNote = probe.diagnosticCommand('clear') ? '日志已清空' : '清空失败';
+            this.incidentAvailable = hasIncident();
+          })
+      }.width('100%').enabled(!this.savingLog)
+      Text(this.savingLog ? '正在导出…' : this.logNote || (this.incidentAvailable ? '已自动保存最近一次异常日志' : '暂无异常日志'))
+        .fontSize(12).fontColor('#A9B2C0').width('100%')
       }
       .width('100%')
       .padding({ left: 20, right: 20, top: 4, bottom: 24 })

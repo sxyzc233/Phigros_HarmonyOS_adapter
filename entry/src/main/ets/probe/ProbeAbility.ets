@@ -1,3 +1,4 @@
+import { startLogs } from './DiagnosticLogs';
 import probe from 'libtransprobe.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import common from '@ohos.app.ability.common';
@@ -45,7 +46,7 @@ export default class ProbeAbility extends UIAbility {
   }
 
   onForeground(): void { probe.setAppForeground(true); this.refreshNetwork(); }
-  onBackground(): void { probe.setAppForeground(false); }
+  onBackground(): void { probe.setAppForeground(false); probe.diagnosticCommand("flush"); }
   onDestroy(): void { probe.setAppForeground(false); if (this.networkTimer >= 0) clearInterval(this.networkTimer); }
 
   private loadSystemTrustRoots(): void {
@@ -74,6 +75,7 @@ export default class ProbeAbility extends UIAbility {
   }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    startLogs(this.context.filesDir, launchParam.lastExitReason);
     backupBeforeSyncFix();
     this.crashDiagnostics.start(this.context.filesDir);
     probe.setSystemLocale(i18n.System.getSystemLocale());

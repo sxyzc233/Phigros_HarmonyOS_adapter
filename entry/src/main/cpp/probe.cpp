@@ -28,6 +28,52 @@
 
 #define LOGI(fmt, ...) OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, fmt, ##__VA_ARGS__)
 
+#include "diagnostic_log.h"
+
+// Process lifetime, like the HiLog callback. Never persist login, URL, save or SDK payloads.
+static DiagnosticLog &diagnostics() {
+    static auto *log = new DiagnosticLog;
+    return *log;
+}
+static void captureDiagnostic(LogType, LogLevel, unsigned, const char *tag, const char *msg) {
+    if (!tag || !msg || std::strlen(msg) > 1024) return;
+    if (std::strcmp(tag, "TransJni") && std::strcmp(tag, "TransProbe") &&
+        std::strcmp(tag, "TransInput")) return;
+    for (const char *prefix : {"JNI_TRACE ", "RENDER_ENTER ", "RENDER_RETURN ", "FRAME_",
+                               "TOUCH_", "INJECT_STALL ", "INTERCEPT_", "CHORD_"}) {
+        if (!std::strncmp(msg, prefix, std::strlen(prefix))) {
+            diagnostics().record(msg);
+            return;
+        }
+    }
+}
+static napi_value DiagnosticCommand(napi_env env, napi_callback_info info) {
+    size_t count = 1, len = 0;
+    napi_value arg, result;
+    napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr);
+    char value[512] = {};
+    bool ok = false;
+    if (count && napi_get_value_string_utf8(env, arg, value, sizeof(value), &len) == napi_ok && len < 511) {
+        std::string op(value, len);
+        if (op.find("/data/storage/el2/") == 0 && op.find("..") == std::string::npos &&
+            op.size() >= 6 && op.substr(op.size()-6) == "/files") {
+            if (diagnostics().start(op + "/phigros-")) {
+                OH_LOG_SetCallback(captureDiagnostic);
+                std::thread([] {
+                    for (;;) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        diagnostics().command("flush");
+                    }
+                }).detach();
+                ok = true;
+            }
+        } else ok = diagnostics().command(op);
+    }
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
+
 namespace {
 
 std::string g_report;
@@ -648,6 +694,7 @@ napi_value Init(napi_env env, napi_value exports){
         {"inputInterceptState", nullptr, InputInterceptState, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"frameStats", nullptr, FrameStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"requestFrameRate", nullptr, RequestFrameRate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"diagnosticCommand", nullptr, DiagnosticCommand, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setJniTrace", nullptr, SetJniTrace, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"frameHealth", nullptr, FrameHealth, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeExternalOpen", nullptr, TakeExternalOpen, nullptr, nullptr, nullptr, napi_default, nullptr},

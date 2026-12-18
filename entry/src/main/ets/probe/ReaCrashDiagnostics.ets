@@ -1,3 +1,4 @@
+import { saveIncident } from './DiagnosticLogs';
 import { fileIo } from '@kit.CoreFileKit';
 import { hiAppEvent, hilog } from '@kit.PerformanceAnalysisKit';
 import probe from 'libtransprobe.so';
@@ -7,6 +8,7 @@ export class ReaCrashDiagnostics {
   private directory: string = '';
   private sequence: number = 0;
   private copied: Set<string> = new Set<string>();
+  private attachStack: boolean = false;
   private walk(source: string, depth: number): void {
     if (depth > 5) return;
     try {
@@ -24,10 +26,12 @@ export class ReaCrashDiagnostics {
     this.copied.add(source);
     try {
       const destination: string = this.directory + '/report-' + (++this.sequence) + '.txt';
-      fileIo.copyFileSync(source, destination);
-      const readable: boolean = probe.publishCrashReport(destination);
+      const stat = fileIo.lstatSync(source);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4 * 1024 * 1024) return;
+      if (!this.attachStack) fileIo.copyFileSync(source, destination);
+      const readable: boolean = this.attachStack || probe.publishCrashReport(destination);
       // Export only stack attribution; never registers, memory, tokens or save data.
-      const report: string = fileIo.readTextSync(destination);
+      const report: string = fileIo.readTextSync(this.attachStack ? source : destination);
       const decoded: string = report.replace(/\\n/g, '\n');
       const external: string[] = report.match(/\/data\/storage\/el2\/(?:log|base\/(?:haps\/entry\/)?files\/hiappevent)\/[A-Za-z0-9_./:-]+/g) ?? [];
       for (const path of external.slice(0, 12)) if (!path.includes('..')) this.copyReport(path, depth + 1);
@@ -48,6 +52,16 @@ export class ReaCrashDiagnostics {
       const lines: string[] = decoded.split('\n');
       const matches: string[] = decoded.match(/#[0-9]{2}\s+pc\s+[^\n\\"]{1,220}/g) ?? [];
       for (const frame of matches.slice(0, 32)) hilog.error(0, 'TransCrashStack', '%{public}s', frame);
+      if (this.attachStack) {
+        // Retain the signal and module offsets only. Exclude paths and memory dumps.
+        const signal = decoded.match(/SIG(SEGV|ABRT|BUS|ILL|TRAP|FPE)/);
+        if (signal) probe.diagnosticCommand('stack ' + signal[0]);
+        for (const frame of matches.slice(0, 32)) {
+          const offset = frame.match(/^#\d{2}\s+pc\s+[a-fA-F0-9]+/);
+          const library = frame.match(/[a-zA-Z0-9_.+-]+\.so/);
+          if (offset && library) probe.diagnosticCommand('stack ' + offset[0] + ' ' + library[0]);
+        }
+      }
       const signals: string[] = decoded.match(/SIG(SEGV|ABRT|BUS|ILL|TRAP|FPE)[^\n\\"]{0,80}/g) ?? [];
       for (const signal of signals.slice(0, 2)) hilog.error(0, 'TransCrashStack', '%{public}s', signal);
       hilog.info(0, 'TransCrashStack', 'REPORT_SHAPE bytes=%{public}d lines=%{public}d frames=%{public}d json=%{public}d', report.length, lines.length, matches.length, report.trim().startsWith('{') ? 1 : 0);
@@ -73,11 +87,17 @@ export class ReaCrashDiagnostics {
           for (const group of groups) for (const info of group.appEventInfos) {
             hilog.error(0, 'TransCrash', 'CRASH_EVENT_RECEIVED name=%{public}s', group.name);
             const params: Record<string, hiAppEvent.ParamType> = info.params as Record<string, hiAppEvent.ParamType>;
+            const time = params['time'];
+            saveIncident(group.name === hiAppEvent.event.APP_FREEZE ? 'APP_FREEZE' : 'APP_CRASH',
+              typeof time === 'number' ? time : 0);
+            this.copied.clear();
+            this.attachStack = true;
             const paths: hiAppEvent.ParamType = params['external_log'];
             if (typeof paths === 'string' && (paths.startsWith(filesDir + '/hiappevent/') || paths.startsWith('/data/storage/el2/log/'))) this.copyReport(paths);
             if (Array.isArray(paths)) for (const item of paths as string[]) {
               if (typeof item === 'string' && (item.startsWith(filesDir + '/hiappevent/') || item.startsWith('/data/storage/el2/log/'))) this.copyReport(item);
             }
+            this.attachStack = false;
           }
         }
       });
