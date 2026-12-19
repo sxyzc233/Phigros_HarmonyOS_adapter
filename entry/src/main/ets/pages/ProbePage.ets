@@ -95,6 +95,12 @@ const OPTIONS_DISMISS_GUARD_MS: number = 1200;
 const SETTINGS_PREFS_NAME: string = 'phigros_display_options';
 const FRAME_RATE_PREF_KEY: string = 'requested_refresh_rate';
 const INPUT_INTERCEPT_PREF_KEY: string = 'input_intercept_wanted';
+const TOUCH_PREDICT_PREF_KEY: string = 'touch_predict';
+const TOUCH_JITTER_PREF_KEY: string = 'touch_jitter';
+const TOUCH_COALESCE_PREF_KEY: string = 'touch_coalesce';
+const TOUCH_DUPE_RECOVER_PREF_KEY: string = 'touch_dupe_recover';
+const TOUCH_TOOL_FILTER_PREF_KEY: string = 'touch_tool_filter';
+const DEBUG_EXPANDED_PREF_KEY: string = 'debug_expanded';
 const FRAME_RATE_GEARS: number[] = [60, 90, 120, 144];
 
 /* Investigation switch: start with the detailed trace already on (see aboutToAppear). */
@@ -387,9 +393,11 @@ struct ProbePage {
   }
 
   @State jniTrace: boolean = false;
+  /* Persisted so the debug section reopens in the same state on the next launch. */
   @State debugExpanded: boolean = false;
   /*
-   * Touch shaping switches. v11 turns the three that touch the reported position back OFF by default.
+   * Touch shaping switches persist in SETTINGS_PREFS_NAME. The switches that change the reported
+   * position default OFF; the tool-input filter also defaults OFF.
    * A predicted position is a guess about where the finger will be: on a hold note that guess can sit
    * outside the note while the real finger is still on it, which the engine reads as the hold breaking.
    * Measured moves are the honest signal, so by default the engine now gets exactly what the panel
@@ -404,7 +412,7 @@ struct ProbePage {
    */
   @State optCoalesce: boolean = true;
   @State optDupeRecover: boolean = true;
-  @State optToolFilter: boolean = true;
+  @State optToolFilter: boolean = false;
   private restartInProgress: boolean = false;
   /* Serial of the last stalled frame we already reported, so one stall logs once, not every poll. */
   private stuckLoggedSerial: string = '';
@@ -456,6 +464,7 @@ struct ProbePage {
      * replaced - which the native half alone cannot distinguish. */
     hilog.info(0x0000, 'TransProbe', 'TOUCH_BUILD_ETS v12');
     this.jniTrace = TRACE_ON_START;
+    this.loadTouchPreferences();
     this.applyTouchOptions();
     this.loadFrameRateGear();
     this.loadInputInterceptWanted();
@@ -1069,6 +1078,55 @@ struct ProbePage {
     }
   }
 
+  private loadTouchPreferences(): void {
+    try {
+      if (this.settingsPreferences === undefined) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      }
+      this.optPredict = this.settingsPreferences.getSync(TOUCH_PREDICT_PREF_KEY, false) as boolean;
+      this.optJitter = this.settingsPreferences.getSync(TOUCH_JITTER_PREF_KEY, false) as boolean;
+      this.optCoalesce = this.settingsPreferences.getSync(TOUCH_COALESCE_PREF_KEY, true) as boolean;
+      this.optDupeRecover = this.settingsPreferences.getSync(TOUCH_DUPE_RECOVER_PREF_KEY, true) as boolean;
+      this.optToolFilter = this.settingsPreferences.getSync(TOUCH_TOOL_FILTER_PREF_KEY, false) as boolean;
+      this.debugExpanded = this.settingsPreferences.getSync(DEBUG_EXPANDED_PREF_KEY, false) as boolean;
+      hilog.info(0x0000, 'TransProbe',
+        'TOUCH_PREF_LOAD predict=%{public}d jitter=%{public}d coalesce=%{public}d dupe=%{public}d tool=%{public}d debug=%{public}d',
+        this.optPredict ? 1 : 0, this.optJitter ? 1 : 0, this.optCoalesce ? 1 : 0,
+        this.optDupeRecover ? 1 : 0, this.optToolFilter ? 1 : 0, this.debugExpanded ? 1 : 0);
+    } catch (error) {
+      hilog.warn(0x0000, 'TransProbe', 'TOUCH_PREF_LOAD failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private persistTouchPreferences(): void {
+    try {
+      if (this.settingsPreferences === undefined) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      }
+      this.settingsPreferences.putSync(TOUCH_PREDICT_PREF_KEY, this.optPredict);
+      this.settingsPreferences.putSync(TOUCH_JITTER_PREF_KEY, this.optJitter);
+      this.settingsPreferences.putSync(TOUCH_COALESCE_PREF_KEY, this.optCoalesce);
+      this.settingsPreferences.putSync(TOUCH_DUPE_RECOVER_PREF_KEY, this.optDupeRecover);
+      this.settingsPreferences.putSync(TOUCH_TOOL_FILTER_PREF_KEY, this.optToolFilter);
+      this.settingsPreferences.putSync(DEBUG_EXPANDED_PREF_KEY, this.debugExpanded);
+      this.settingsPreferences.flushSync();
+    } catch (error) {
+      hilog.error(0x0000, 'TransProbe', 'TOUCH_PREF_SAVE failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private onTouchPreferenceChanged(): void {
+    this.applyTouchOptions();
+    this.persistTouchPreferences();
+  }
+
+  private toggleDebugExpanded(): void {
+    this.debugExpanded = !this.debugExpanded;
+    this.persistTouchPreferences();
+  }
+
   /*
    * Asks the compositor for the selected gear. 0 means it accepted the range, -2 means no surface yet
    * (the request is remembered and applied on the next surface), anything else is the platform refusing
@@ -1223,7 +1281,7 @@ struct ProbePage {
         .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.optToolFilter })
-          .onChange((isOn: boolean) => { this.optToolFilter = isOn; this.applyTouchOptions(); })
+          .onChange((isOn: boolean) => { this.optToolFilter = isOn; this.onTouchPreferenceChanged(); })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1271,7 +1329,7 @@ struct ProbePage {
       .width('100%')
       .justifyContent(FlexAlign.SpaceBetween)
       .margin({ top: 16 })
-      .onClick(() => { this.debugExpanded = !this.debugExpanded; })
+      .onClick(() => { this.toggleDebugExpanded(); })
 
       if (this.debugExpanded) {
       Row() {
@@ -1319,7 +1377,7 @@ struct ProbePage {
         .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.optPredict })
-          .onChange((isOn: boolean) => { this.optPredict = isOn; this.applyTouchOptions(); })
+          .onChange((isOn: boolean) => { this.optPredict = isOn; this.onTouchPreferenceChanged(); })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1334,7 +1392,7 @@ struct ProbePage {
         .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.optJitter })
-          .onChange((isOn: boolean) => { this.optJitter = isOn; this.applyTouchOptions(); })
+          .onChange((isOn: boolean) => { this.optJitter = isOn; this.onTouchPreferenceChanged(); })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1349,7 +1407,7 @@ struct ProbePage {
         .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.optCoalesce })
-          .onChange((isOn: boolean) => { this.optCoalesce = isOn; this.applyTouchOptions(); })
+          .onChange((isOn: boolean) => { this.optCoalesce = isOn; this.onTouchPreferenceChanged(); })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1364,7 +1422,7 @@ struct ProbePage {
         .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.optDupeRecover })
-          .onChange((isOn: boolean) => { this.optDupeRecover = isOn; this.applyTouchOptions(); })
+          .onChange((isOn: boolean) => { this.optDupeRecover = isOn; this.onTouchPreferenceChanged(); })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
