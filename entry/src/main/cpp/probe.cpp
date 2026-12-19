@@ -38,9 +38,10 @@ static DiagnosticLog &diagnostics() {
 static void captureDiagnostic(LogType, LogLevel, unsigned, const char *tag, const char *msg) {
     if (!tag || !msg || std::strlen(msg) > 1024) return;
     if (std::strcmp(tag, "TransJni") && std::strcmp(tag, "TransProbe") &&
-        std::strcmp(tag, "TransInput")) return;
+        std::strcmp(tag, "TransInput") && std::strcmp(tag, "TransAudio")) return;
     for (const char *prefix : {"JNI_TRACE ", "RENDER_ENTER ", "RENDER_RETURN ", "FRAME_",
-                               "TOUCH_", "INJECT_STALL ", "INTERCEPT_", "CHORD_"}) {
+                               "HANG_", "THREAD_", "GAME_RESTART_", "FMOD_", "AUDIO_",
+                               "KEYBOARD_", "TOUCH_", "INJECT_STALL ", "INTERCEPT_", "CHORD_"}) {
         if (!std::strncmp(msg, prefix, std::strlen(prefix))) {
             diagnostics().record(msg);
             return;
@@ -615,6 +616,7 @@ napi_value SetJniTrace(napi_env env, napi_callback_info info)
  * not-yet-started engine can never look like a hang.
  */
 extern "C" void ReaFrameHealth(unsigned long long *serial, unsigned int *stuckMs, unsigned long long *frames);
+extern "C" bool ReaExplicitRestartStuck();
 
 napi_value FrameHealth(napi_env env, napi_callback_info info)
 {
@@ -632,6 +634,8 @@ napi_value FrameHealth(napi_env env, napi_callback_info info)
     napi_set_named_property(env, out, "stuckMs", value);
     napi_create_int64(env, (int64_t)frames, &value);
     napi_set_named_property(env, out, "frames", value);
+    napi_get_boolean(env, ReaExplicitRestartStuck(), &value);
+    napi_set_named_property(env, out, "explicitRestartStuck", value);
     return out;
 }
 
