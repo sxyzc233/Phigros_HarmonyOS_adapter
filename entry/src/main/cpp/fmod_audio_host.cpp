@@ -76,11 +76,15 @@ void Worker(std::shared_ptr<Device> d){
     OH_LOG_Print(LOG_APP,result?LOG_ERROR:LOG_INFO,0,"TransAudio","FMOD_RENDERER result=%{public}d rate=%{public}d channels=%{public}d blockFrames=%{public}d",result,rate,channels,frames);
     if(!result&&d->renderer)while(d->active)usleep(10000);
     if(d->renderer){OH_AudioRenderer_Stop(d->renderer);OH_AudioRenderer_Release(d->renderer);d->renderer=nullptr;}
+    OH_LOG_Print(LOG_APP,LOG_INFO,0,"TransAudio","FMOD_WORKER_EXIT object=%{public}llu active=%{public}d running=%{public}d",
+                 (unsigned long long)(uintptr_t)d->object,d->active?1:0,d->running?1:0);
     d->running=false;
 }
 }
 extern "C" void ReaFmodStart(uintptr_t unityBase,void *object){
     std::lock_guard<std::mutex> lock(deviceMutex);
+    OH_LOG_Print(LOG_APP,LOG_INFO,0,"TransAudio","FMOD_HOST_START object=%{public}llu oldActive=%{public}d oldRunning=%{public}d",
+                 (unsigned long long)(uintptr_t)object,device&&device->active?1:0,device&&device->running?1:0);
     if(device&&device->active&&device->object==object)return;
     if(device)device->active=false;
     if(!unityBase)return;
@@ -92,5 +96,10 @@ extern "C" void ReaFmodStart(uintptr_t unityBase,void *object){
     d->running=true;device=d;
     std::thread(Worker,d).detach();
 }
-extern "C" void ReaFmodStop(){std::lock_guard<std::mutex> lock(deviceMutex);if(device)device->active=false;}
+extern "C" void ReaFmodStop(){
+    std::lock_guard<std::mutex> lock(deviceMutex);
+    OH_LOG_Print(LOG_APP,LOG_INFO,0,"TransAudio","FMOD_HOST_STOP activeBefore=%{public}d runningBefore=%{public}d",
+                 device&&device->active?1:0,device&&device->running?1:0);
+    if(device)device->active=false;
+}
 extern "C" bool ReaFmodRunning(){std::lock_guard<std::mutex> lock(deviceMutex);return device&&device->running&&device->active;}
