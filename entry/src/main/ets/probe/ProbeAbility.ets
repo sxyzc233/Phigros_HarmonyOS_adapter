@@ -25,7 +25,6 @@ export default class ProbeAbility extends UIAbility {
   private crashDiagnostics: ReaCrashDiagnostics = new ReaCrashDiagnostics();
 
   private refreshNetwork(): void {
-    try { probe.setDisplayRefreshRate(display.getDefaultDisplaySync().refreshRate); } catch (_) {}
     try {
       const net = connection.getDefaultNetSync();
       let type: number = 0;
@@ -45,9 +44,21 @@ export default class ProbeAbility extends UIAbility {
     }
   }
 
-  onForeground(): void { probe.setAppForeground(true); this.refreshNetwork(); }
+  private syncDisplayRate = (): void => {
+    try { probe.setDisplayRefreshRate(display.getDefaultDisplaySync().refreshRate); } catch (_) {}
+  };
+
+  onForeground(): void {
+    try { probe.setDisplayRefreshRate(display.getDefaultDisplaySync().refreshRate); } catch (_) {}
+    probe.setAppForeground(true);
+    this.refreshNetwork();
+  }
   onBackground(): void { probe.setAppForeground(false); probe.diagnosticCommand("flush"); }
-  onDestroy(): void { probe.setAppForeground(false); if (this.networkTimer >= 0) clearInterval(this.networkTimer); }
+  onDestroy(): void {
+    try { display.off('change', this.syncDisplayRate); } catch (_) {}
+    probe.setAppForeground(false);
+    if (this.networkTimer >= 0) clearInterval(this.networkTimer);
+  }
 
   private loadSystemTrustRoots(): void {
     let loaded: number = 0;
@@ -75,6 +86,8 @@ export default class ProbeAbility extends UIAbility {
   }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    try { probe.setDisplayRefreshRate(display.getDefaultDisplaySync().refreshRate); } catch (_) {}
+    try { display.on('change', this.syncDisplayRate); } catch (_) {}
     startLogs(this.context.filesDir, launchParam.lastExitReason);
     backupBeforeSyncFix();
     this.crashDiagnostics.start(this.context.filesDir);

@@ -12,22 +12,25 @@ extern "C" void ReaQueueTouchSnapshot(int,int,double,double,const int*,const dou
 extern "C" void ReaUseNativeSurface(void *);
 static std::atomic<bool> g_nativeTouch{false};
 
-/*
- * Refresh the XComponent asks the compositor for, in Hz. The panel's own ceiling still wins: if the
- * display tops out lower, the request is clamped and the frame pacer keeps following the real callback
- * cadence. 144 is what this panel can do and it is the single biggest lever on touch-to-photon latency -
- * a 120 Hz request leaves ~8 ms of frame time in the path, 144 Hz leaves ~7 ms, and the measured
- * input-to-render p50 sat at 15.8 ms even after exclusive touch. The options sheet can lower it.
- */
-static std::atomic<int32_t> g_expectedHz{144};
+// Zero leaves the system default intact until an explicit or automatic request.
+static std::atomic<int32_t> g_expectedHz{0};
+extern "C" int ReaTargetHz(){return g_expectedHz.load();}
+static int ApplyRate(OH_NativeXComponent *component, int32_t hz){
+    OH_NativeXComponent_ExpectedRateRange range{hz,hz,hz};
+    int result=OH_NativeXComponent_SetExpectedFrameRateRange(component,&range);
+    if(result!=0){
+        range.min=24;
+        result=OH_NativeXComponent_SetExpectedFrameRateRange(component,&range);
+    }
+    return result;
+}
 static OH_NativeXComponent *g_component = nullptr;
 
 static void DisplayFrame(OH_NativeXComponent *,uint64_t timestamp,uint64_t target){ReaDisplayFrame(timestamp,target);}
 static void SurfaceCreated(OH_NativeXComponent *component,void *window){
     g_nativeTouch=true;ReaUseNativeSurface(window);
     const int32_t hz=g_expectedHz.load();
-    OH_NativeXComponent_ExpectedRateRange range{30,hz,hz};
-    int rate=OH_NativeXComponent_SetExpectedFrameRateRange(component,&range);
+    int rate=hz ? ApplyRate(component,hz) : 0;
     int callback=OH_NativeXComponent_RegisterOnFrameCallback(component,DisplayFrame);
     OH_LOG_Print(LOG_APP,LOG_INFO,0,"TransFrame","DISPLAY_RATE_REQUEST expected=%{public}d result=%{public}d callback=%{public}d",hz,rate,callback);
 }
@@ -45,8 +48,7 @@ extern "C" int ReaRequestFrameRate(int hz)
         OH_LOG_Print(LOG_APP,LOG_INFO,0,"TransFrame","DISPLAY_RATE_REQUEST expected=%{public}d deferred=1",hz);
         return -2;
     }
-    OH_NativeXComponent_ExpectedRateRange range{30,hz,hz};
-    int result=OH_NativeXComponent_SetExpectedFrameRateRange(g_component,&range);
+    int result=ApplyRate(g_component,hz);
     OH_LOG_Print(LOG_APP,LOG_INFO,0,"TransFrame","DISPLAY_RATE_REQUEST expected=%{public}d result=%{public}d live=1",hz,result);
     return result;
 }

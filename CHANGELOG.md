@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.2.0 帧率优化预发布版（166）
+
+- 根据设备支持的刷新率提供档位，保存触控设置，改进渲染节奏和诊断日志。
+- 参考 CreeperMPG 的 [PR #2](https://github.com/sxyzc233/Phigros_HarmonyOS_adapter/pull/2) 调整选项、键盘避让和重启判断。普通长帧只留档。
+- 项目许可改为 MITNC-1.0，原 MIT 授权及第三方声明见 THIRD_PARTY_NOTICES.md。
+
 ## 4.2.0
 
 - 适配 Android 4.2.0，更新 IL2CPP 元数据缓存目录和 3509 项资源的校验信息。鸿蒙版本代码升至 164。

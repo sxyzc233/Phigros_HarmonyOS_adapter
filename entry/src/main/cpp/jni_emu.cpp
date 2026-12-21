@@ -1,3 +1,5 @@
+#include <qos/qos.h>
+extern "C" void ReaTraceLine(const char *);
 /*
  * A miniature Android framework for hosting Unity's Java-facing native code on HarmonyOS.
  *
@@ -96,6 +98,12 @@ void Emit(const char *fmt, ...)
     va_start(args, fmt);
     vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
+    // The render and Choreographer paths already have an asynchronous file sink.
+    if (!strncmp(buffer,"JNI_TRACE ",10) || !strncmp(buffer,"RENDER_ENTER ",13) ||
+        !strncmp(buffer,"RENDER_RETURN ",14)) {
+        ReaTraceLine(buffer);
+        return;
+    }
     { std::lock_guard<std::mutex> lock(g_logMutex);
       // The bootstrap report is bounded; runtime diagnostics stay in hilog.
       if(g_log.size()<262144){g_log += buffer;g_log += "\n";} }
@@ -337,6 +345,7 @@ extern "C" void ReaSetJniTrace(bool on)
 extern "C" bool ReaJniTraceState() { return g_jniTraceAll.load(std::memory_order_relaxed); }
 bool g_manualIl2cppInit = false;
 unsigned long g_unityBase = 0;
+unsigned long g_il2cppBase = 0;
 bool g_callChainRoot = false;
 bool g_directRender = true;
 bool g_gfxOnWorker = false;
@@ -859,6 +868,7 @@ void *DispatchObjectCall(FakeObject *obj, MethodRef *m, void *arg0, void *arg1,v
             if(name=="getDefault")return NewObject("android/os/LocaleList");
         }
         if(m->cls=="org/fmod/FMODAudioDevice"){
+            if(name!="isRunning")Emit("FMOD_DEVICE_CALL name=%s signature=%s",name.c_str(),m->signature.c_str());
             if(name=="start"){ReaFmodStart(g_unityBase,obj);return nullptr;}
             if(name=="stop"||name=="close"){ReaFmodStop();return nullptr;}
             if(name=="isRunning")return (void *)(intptr_t)ReaFmodRunning();
@@ -3051,13 +3061,19 @@ static std::atomic<uint64_t> g_frameSerial{0};
  * slow one - normal frames here are 7-25 ms, so the margin is measured in hundreds.
  */
 static std::atomic<int64_t> g_frameStartNs{-1};
-static volatile unsigned long g_hangPc = 0;
-static volatile unsigned long g_hangLr = 0;
-static volatile unsigned long g_hangSp = 0;
-static volatile unsigned long g_hangArg0 = 0;
-static volatile unsigned long g_hangArg1 = 0;
-static volatile unsigned long g_hangArg2 = 0;
-static volatile bool g_hangReported = false;
+static std::atomic<unsigned long> g_hangPc{0};
+static std::atomic<unsigned long> g_hangSp{0};
+static std::atomic<bool> g_hangReported{false};
+/*
+ * Set only when the blocked frame's stack still contains the cloud-save restart call site inside
+ * GameInformation.DestroyMainForRestart. This is an explicit in-game restart, not a generic stall.
+ */
+static std::atomic<uint64_t> g_restartFrame{~0ULL};
+/*
+ * Sample a still-unfinished frame before the ArkTS watchdog's 5 s restart deadline. The old 15 s
+ * wait meant a real FRAME_STUCK restart killed the process before its native stack was ever captured.
+ */
+static constexpr int kFrameHangReportSeconds = 2;
 
 static void DumpThreads(void);
 
@@ -3066,12 +3082,8 @@ static void HangSignalHandler(int signalNumber, siginfo_t *info, void *context)
     (void)signalNumber;
     (void)info;
     ucontext_t *ucontext = (ucontext_t *)context;
-    g_hangPc = (unsigned long)ucontext->uc_mcontext.pc;
-    g_hangLr = (unsigned long)ucontext->uc_mcontext.regs[30];
     g_hangSp = (unsigned long)ucontext->uc_mcontext.sp;
-    g_hangArg0 = (unsigned long)ucontext->uc_mcontext.regs[0];
-    g_hangArg1 = (unsigned long)ucontext->uc_mcontext.regs[1];
-    g_hangArg2 = (unsigned long)ucontext->uc_mcontext.regs[2];
+    g_hangPc = (unsigned long)ucontext->uc_mcontext.pc;
 }
 
 static void *HangWatchdog(void *raw)
@@ -3079,17 +3091,25 @@ static void *HangWatchdog(void *raw)
     (void)raw;
     for (;;) {
         sleep(1);
+
         if (!g_frameInProgress || g_hangReported || !g_frameThreadValid) continue;
         static int waited = 0;
         static uint64_t observedFrame=~0ULL;
         uint64_t currentFrame=g_frameSerial.load();
         if(currentFrame!=observedFrame){observedFrame=currentFrame;waited=0;}
-        if (++waited < 15) continue;
+        if (++waited < kFrameHangReportSeconds) continue;
         waited = 0;
+        const int64_t frameStarted = g_frameStartNs.load(std::memory_order_relaxed);
+        int64_t nowNs = 0;
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) nowNs = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+        const uint64_t elapsedMs = frameStarted >= 0 && nowNs > frameStarted
+            ? (uint64_t)((nowNs - frameStarted) / 1000000LL) : 0;
+        if (elapsedMs < 1000 || currentFrame < 512) continue;
         g_hangPc = 0;
-        pthread_kill(g_frameThread, SIGUSR1);
+        if (pthread_kill(g_frameThread, SIGUSR1) != 0) continue;
         usleep(200000);
-        if (g_hangPc != 0) {
+        if (g_hangPc != 0 && g_frameStartNs.load() == frameStarted && g_frameSerial.load() == currentFrame) {
             Dl_info where;
             memset(&where, 0, sizeof(where));
             const char *module = "?";
@@ -3098,38 +3118,86 @@ static void *HangWatchdog(void *raw)
                 module = where.dli_fname;
                 offset = (unsigned long)(uintptr_t)g_hangPc - (unsigned long)(uintptr_t)where.dli_fbase;
             }
-            Emit("FRAME_HANG pc=0x%lx (%s+0x%lx) lr=0x%lx", g_hangPc, module, offset, g_hangLr);
-            ReaDumpThreadAbi();
-            ReaLogUnityJobs();
-            if (g_unityBase) {
-                DumpThreads();
-            Emit("FRAME_HANG args x0=0x%lx (libunity+0x%lx) x1=0x%lx x2=0x%lx", g_hangArg0,
-                     g_hangArg0 > g_unityBase ? g_hangArg0 - g_unityBase : 0, g_hangArg1, g_hangArg2);
-            }
-            /* Raw words first: filtering can hide the actual caller. */
-            {
-                unsigned long *raw = (unsigned long *)(uintptr_t)g_hangSp;
-                for (int step = 0; step < 48; step++) {
-                    unsigned long value = 0;
-                    memcpy(&value, raw + step, sizeof(value));
-                    if (value < 0x1000) continue;
-                    Emit("HANG_RAW [%d] 0x%lx", step, value);
+            Emit("FRAME_HANG frame=%llu elapsed_ms=%llu module=%s offset=0x%lx",
+                 (unsigned long long)currentFrame, (unsigned long long)elapsedMs, module, offset);
+            /*
+             * After the signal returns the sampled thread may finish its frame and overwrite that stack.
+             * Only inspect it while the same frame is still in flight, and never read past the stack
+             * mapping: pthread_getattr_np gives the actual bounds, so a deep or shallow stack cannot
+             * turn the diagnostic scan into a fault.
+             */
+            const bool stillOnSameFrame = g_frameInProgress.load(std::memory_order_relaxed) &&
+                g_frameSerial.load(std::memory_order_relaxed) == currentFrame;
+            if (!stillOnSameFrame) {
+                Emit("FRAME_HANG_RECOVERED frame=%llu before_stack_scan", (unsigned long long)currentFrame);
+            } else {
+                void *stackBase = nullptr;
+                size_t stackSize = 0;
+                pthread_attr_t frameAttr;
+                if (pthread_getattr_np(g_frameThread, &frameAttr) == 0) {
+                    if (pthread_attr_getstack(&frameAttr, &stackBase, &stackSize) != 0) stackSize = 0;
+                    pthread_attr_destroy(&frameAttr);
+                }
+                const unsigned long spAddr = (unsigned long)g_hangSp;
+                const unsigned long stackLo = (unsigned long)(uintptr_t)stackBase;
+                const unsigned long stackHi = stackLo + (unsigned long)stackSize;
+                if (!stackSize || spAddr < stackLo || spAddr >= stackHi) {
+                    Emit("FRAME_STACK_SKIP outside_stack");
+                } else {
+                    const unsigned long *stack = (const unsigned long *)(uintptr_t)spAddr;
+                    const size_t availableWords = (stackHi - spAddr) / sizeof(unsigned long);
+                    /* Walk the waiting thread's own stack for return addresses inside libunity. */
+                    int reported = 0;
+                    for (int step = 0; step < 256 && step < (int)availableWords && reported < 10; step++) {
+                        unsigned long value = 0;
+                        memcpy(&value, stack + step, sizeof(value));
+                        if (!g_unityBase) continue;
+                        unsigned long guess = value - g_unityBase;
+                        if (value < g_unityBase || guess < 0x3fed90UL || guess >= 0x12ef5f4UL) continue;
+                        Emit("FRAME_STACK [%d] libunity+0x%lx", step, guess);
+                        reported++;
+                    }
+                    /*
+                     * The cloud-save "keep cloud save" path tears the main object down and reloads the
+                     * scene. The new GameInformation.Awake then calls AudioConfiguration.Reset, which
+                     * enters Unity's audio reinitialisation and stops returning on this host. The
+                     * managed return addresses still on that live stack are:
+                     *   libil2cpp+0x1CBB280  GameInformation.Awake, after calling AudioConfiguration.Reset
+                     *   libil2cpp+0x3C176A4  AudioConfiguration.Reset, after its native call
+                     * The earlier LoadCloudSave/DestroyMainForRestart frame has already returned because
+                     * LoadScene schedules the new scene for the following frame, so it cannot be the
+                     * marker. The two addresses above identify the in-game reinitialisation that is
+                     * actually blocked, without relying on a five-second timeout.
+                     */
+                    if (g_il2cppBase) {
+                        const unsigned long awakeResetReturn = g_il2cppBase + 0x1CBB280UL;
+                        const unsigned long audioResetReturn = g_il2cppBase + 0x3C176A4UL;
+                        const unsigned long il2cppCodeStart = g_il2cppBase + 0x1C6A044UL;
+                        const unsigned long il2cppCodeEnd = g_il2cppBase + 0x3E9A47CUL;
+                        bool awakeResetFrame = false;
+                        bool audioResetFrame = false;
+                        int managedReported = 0;
+                        const int scanWords = availableWords < 1024 ? (int)availableWords : 1024;
+                        for (int step = 0; step < scanWords; step++) {
+                            unsigned long value = 0;
+                            memcpy(&value, stack + step, sizeof(value));
+                            if (value == awakeResetReturn) awakeResetFrame = true;
+                            if (value == audioResetReturn) audioResetFrame = true;
+                            if (value >= il2cppCodeStart && value < il2cppCodeEnd && managedReported < 16) {
+                                Emit("FRAME_STACK_IL2CPP [%d] libil2cpp+0x%lx", step, value - g_il2cppBase);
+                                managedReported++;
+                            }
+                        }
+                        if (awakeResetFrame && audioResetFrame && g_frameSerial.load() == currentFrame &&
+                            g_frameStartNs.load() == frameStarted) {
+                            g_restartFrame.store(currentFrame, std::memory_order_release);
+                            Emit("FRAME_RESTART_INTENT frame=%llu elapsed_ms=%llu site=GameInformation.Awake->AudioConfiguration.Reset",
+                                 (unsigned long long)currentFrame, (unsigned long long)elapsedMs);
+                        }
+                    }
                 }
             }
-
-            /* Walk the waiting thread's own stack for return addresses inside libunity. */
-            unsigned long *stack = (unsigned long *)(uintptr_t)g_hangSp;
-            int reported = 0;
-            for (int step = 0; step < 256 && reported < 10; step++) {
-                unsigned long value = 0;
-                memcpy(&value, stack + step, sizeof(value));
-                if (!g_unityBase) continue;
-                unsigned long guess = value - g_unityBase;
-                if (value < g_unityBase || guess < 0x3fed90UL || guess >= 0x12ef5f4UL) continue;
-                Emit("FRAME_STACK [%d] libunity+0x%lx", step, guess);
-                reported++;
-            }
-            g_hangReported = true;
+            if (g_frameSerial.load() == currentFrame) g_hangReported = true;
         }
     }
     return nullptr;
@@ -3207,7 +3275,10 @@ static void DumpThreads(void)
             }
             fclose(statFile);
         }
-        if (shown < 80) {
+        const bool audioOrFrameThread = strstr(name, "FMOD") || strstr(name, "UnityMain") ||
+            strstr(name, "UnityGfx") || strstr(name, "UnityChoreo") || strstr(name, "OS_Audio") ||
+            strstr(name, "OS_Recreate");
+        if (shown < 80 || audioOrFrameThread) {
             snprintf(path,sizeof(path),"/proc/self/task/%s/status",entry->d_name);
             if (FILE *status=fopen(path,"r")) {
                 char line[256];
@@ -3230,7 +3301,7 @@ static void DumpThreads(void)
                 fclose(syscallFile);
             }
             Emit("HANG_THREAD %s state=%c syscall=[%s]", name, state, syscallText);
-            shown++;
+            if (shown < 80) shown++;
         }
     }
     closedir(dir);
@@ -4009,7 +4080,7 @@ static void *UnityHostBody(void *raw)
             if(!first){resume();focus(true);}
             everResumed=true;running=true;seenFocus=true;
             /* A pause is not a dropped frame: restart the pacing measurement on the first frame back. */
-            lastIterStart=0;
+            lastIterStart=0;fpsWindowStart=MonotonicNs();fpsWindowFrames=0;frameBaseMs=-1;
             g_inputReady.store(frame>=4&&start->inject,std::memory_order_release);
             Emit("LIFECYCLE resume done frame=%llu surface=%llu tid=%d",(unsigned long long)frame,(unsigned long long)boundEpoch,(int)syscall(SYS_gettid));
         } else if(running&&bound&&state.surface&&(bound->width!=state.surface->width||bound->height!=state.surface->height)) {
@@ -4054,6 +4125,7 @@ static void *UnityHostBody(void *raw)
         lastIterStart=iterStart;
         auto begin=std::chrono::steady_clock::now();
         g_frameSerial=frame;g_frameInProgress=true;g_hangReported=false;
+
         /*
          * Both edges of the call, so a hang reads as an ENTER with no RETURN rather than as silence.
          * Without the RETURN line we could not tell "the engine is stuck inside" from "the loop left".
@@ -4074,6 +4146,8 @@ static void *UnityHostBody(void *raw)
             uint64_t fpsNow=MonotonicNs(),fpsElapsed=fpsNow-fpsWindowStart;
             if(fpsElapsed>=1000000000ULL) {
                 g_frameRate.store((uint32_t)((uint64_t)fpsWindowFrames*1000000000ULL/fpsElapsed),std::memory_order_relaxed);
+                if (traceFrame) Emit("FRAME_PACING render_fps=%u display_hz=%.1f callback_hz=%.1f target_hz=%d",
+                    g_frameRate.load(),ReaDisplayRefreshRate(),ReaCallbackHz(),ReaTargetHz());
                 fpsWindowFrames=0;fpsWindowStart=fpsNow;
             }
         }
@@ -4136,6 +4210,12 @@ extern "C" void ReaFrameHealth(unsigned long long *serial, unsigned int *stuckMs
     if (started < 0) { *stuckMs = 0; return; }
     const int64_t elapsedMs = (MonotonicNs() - started) / 1000000;
     *stuckMs = elapsedMs > 0 ? (unsigned int)elapsedMs : 1;
+}
+
+/* True while a blocked frame still belongs to the explicit cloud-save in-game restart path. */
+extern "C" bool ReaExplicitRestartStuck(unsigned long long serial)
+{
+    return g_restartFrame.load() == serial && g_frameSerial.load() == serial && g_frameStartNs.load() >= 0;
 }
 
 static constexpr std::chrono::milliseconds kMoveInterval{4};
@@ -4369,6 +4449,7 @@ static void ApplySnapshotJob(const TouchJob &job)
 
 static void *TouchJobBody(void *)
 {
+    Emit("TOUCH_WORKER_QOS result=%d", OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE));
     pthread_setname_np(pthread_self(),"ReaTouchInject");
     int64_t lastLogNs=0;
     int queueLogs=0;
@@ -4707,6 +4788,8 @@ extern "C" const char *ReaUnityProbe()
                 InitFn il2cppInit = (InitFn)dlsym(il2cppHandle, "il2cpp_init");
                 if (il2cppInit && dladdr((void *)il2cppInit, &il2cppInfo) && il2cppInfo.dli_fbase) {
                     g_il2cppHandle = il2cppHandle;
+                    g_il2cppBase = (unsigned long)(uintptr_t)il2cppInfo.dli_fbase;
+                    Emit("GAME_RESTART_OBSERVER base=0x%lx awake_reset=libil2cpp+0x1cbb280 reset_native=libil2cpp+0x3c176a4", g_il2cppBase);
                     ReaConfigureExceptionTrace(il2cppHandle);
                     int il2cppPatched = ReaPatchPthreadGOT(il2cppInfo.dli_fbase);
                     Emit("il2cpp GOT slots redirected: %d", il2cppPatched);

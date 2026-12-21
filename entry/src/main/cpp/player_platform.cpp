@@ -13,7 +13,7 @@ std::mutex keyboardMutex;
 ReaKeyboardState keyboard;
 std::vector<ReaKeyboardEvent> events;
 std::atomic<int64_t> lastFrame{0}, period{16666667};
-std::atomic<double> refresh{60};
+std::atomic<double> refresh{60}, callbackRate{0};
 std::atomic<bool> exitRequested{false};
 std::mutex dialogMutex;
 ReaDialogState dialog;
@@ -50,7 +50,8 @@ napi_value ReplyKeyboard(napi_env e,napi_callback_info info){
 }
 napi_value DisplayRate(napi_env e,napi_callback_info info){
     size_t n=1;napi_value a;napi_get_cb_info(e,info,&n,&a,nullptr,nullptr);double hz=0;
-    if(n&&napi_get_value_double(e,a,&hz)==napi_ok&&std::isfinite(hz)&&hz>=24&&hz<=240){refresh=hz;period=int64_t(1e9/hz);}
+    if(n&&napi_get_value_double(e,a,&hz)==napi_ok&&std::isfinite(hz)&&hz>=24&&hz<=240){refresh=hz;
+        if (Now()-lastFrame.load()>250000000LL) period=int64_t(1e9/hz);}
     napi_value v;napi_get_undefined(e,&v);return v;
 }
 napi_value ExitRequested(napi_env e,napi_callback_info){napi_value v;napi_get_boolean(e,exitRequested.load(),&v);return v;}
@@ -141,10 +142,36 @@ void ReaExportPlatform(napi_env e,napi_value o){napi_property_descriptor d[]={
 }
 extern "C" void ReaDisplayFrame(uint64_t timestamp,uint64_t target){
     (void)target;int64_t before=lastFrame.exchange(timestamp),delta=int64_t(timestamp)-before;
-    if(before>0&&delta>4000000&&delta<50000000){
-        // Real callback cadence, not a fabricated 120Hz device capability.
-        int64_t p=period.load();if(std::llabs(delta-p)<p/5)period=(p*7+delta)/8;
+    // Only the XComponent frame callback updates this candidate. A single missed
+    // vsync must not halve the clock, but a sustained 60/120/144 switch must converge.
+    static int64_t sampleStart=0;
+    static unsigned callbacks=0;
+    if (!sampleStart || delta<=0 || delta>250000000) {
+        sampleStart=timestamp; callbacks=0; callbackRate=0;
+    } else {
+        ++callbacks;
+        if (int64_t(timestamp)-sampleStart>=500000000) {
+            callbackRate=1e9*callbacks/(int64_t(timestamp)-sampleStart);
+            sampleStart=timestamp; callbacks=0;
+        }
     }
+    static int64_t candidate = 0;
+    static unsigned samples = 0;
+    if (before<=0 || delta<4000000 || delta>50000000) { samples=0; return; }
+    const int64_t p=period.load();
+    if (std::llabs(delta-p)<p/12) {
+        samples=0;
+        period=(p*7+delta)/8;
+    } else if (!samples || std::llabs(delta-candidate)>candidate/16) {
+        candidate=delta;
+        samples=1;
+    } else {
+        candidate=(candidate*samples+delta)/(samples+1);
+        if (++samples>=6) { period=candidate; samples=0; }
+    }
+}
+extern "C" double ReaCallbackHz(){
+    return Now()-lastFrame.load()<250000000LL ? callbackRate.load() : 0;
 }
 extern "C" double ReaDisplayRefreshRate(){return refresh.load();}
 extern "C" int64_t ReaNextFrameDelayNs(int64_t minimum){

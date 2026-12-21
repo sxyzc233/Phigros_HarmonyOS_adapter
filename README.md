@@ -1,10 +1,12 @@
 # Phigros HarmonyOS Adapter
 
-将 Android ARM64 Unity Player 运行于 HarmonyOS 的实验性兼容层。当前版本匹配 **Phigros Android 4.2.0**，HAP 的版本名为 `4.2.0`，内部版本号为 `164`。
+将 Android ARM64 Unity Player 运行于 HarmonyOS 的实验性兼容层。当前版本匹配 **Phigros Android 4.2.0**，HAP 的版本名为 `4.2.0`，内部版本号为 `166`。
 
 这是社区研究项目，与 Phigros、Pigeon Games、Unity、TapTap 或华为没有官方隶属关系。仓库发布的是兼容层源码，不包含原游戏、Unity 引擎、曲绘、音乐、谱面、存档或签名证书。
 
 ## 实现与状态
+
+- 连续返回两次打开选项。触控优化、独占触屏、刷新率档位及自动申请选项会保存在本机。展开「调试与日志」可导出记录。
 
 - 使用原 Android ARM64 引擎与 IL2CPP，补充 JNI、线程同步、资源读取、网络与系统接口。
 - 启动资源不随 HAP 打包：从应用内导入的原 APK 读取。未压缩的条目（全部歌曲、曲绘与音频）直接按原包内偏移读取，需要解压的条目在**引擎启动前**一次性写入沙箱缓存，每条都按原包的 CRC 与长度校验。因此 HAP 体积不再随游戏资源增长。
@@ -71,6 +73,6 @@
 
 ## 许可证
 
-兼容层源码采用 [MIT](LICENSE)。第三方游戏、引擎、SDK 与素材不在该许可范围内，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目维护者拥有权利的代码和文档采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)，属于源码可用许可。该许可限制 Anthropic 及其关联方等指定主体，详见第 2 条。此前按 MIT 发布的版本及第三方 MIT 贡献保留原许可。第三方游戏、引擎、SDK 与素材不在该许可范围内，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 #欢迎来QQ群玩198813727，进群答案：https://space.bilibili.com/695172110

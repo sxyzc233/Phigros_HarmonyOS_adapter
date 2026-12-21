@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { exportLogs, hasIncident, saveIncident } from '../probe/DiagnosticLogs';
 import probe from 'libtransprobe.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -6,6 +7,8 @@ import { TapAuthFlow, TapAuthView } from '../probe/TapAuthFlow';
 import { TapLoginFlow } from '../probe/TapLoginFlow';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { picker } from '@kit.CoreFileKit';
+import { preferences } from '@kit.ArkData';
+import { curves, display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { originalApkReady, existingApkCompatible, importOriginalApk, downloadOriginalApk } from '../probe/OriginalApk';
 import { APK_PROFILE_ID } from '../probe/ApkProfile';
 
@@ -75,15 +78,31 @@ interface FrameStats {
   fps: number; frames: number;
 }
 
-/* The native render loop's current frame, how long it has been running (0 = no frame in flight) and
- * how many frames have completed since start. */
+/* The native render loop's current frame, how long it has been running (0 = no frame in flight),
+ * how many frames have completed since start, and whether that blocked stack belongs to the
+ * explicit in-game restart path. */
 interface FrameHealth {
-  serial: number; stuckMs: number; frames: number;
+  serial: number; stuckMs: number; frames: number; explicitRestartStuck: boolean;
 }
 
 /* Window for the second back press; long enough for a deliberate double press, short enough to
  * not feel like the first press was remembered. */
 const DOUBLE_BACK_MS: number = 1500;
+
+/* Keep an accidental backdrop tap or Back press from dismissing the freshly opened options sheet. */
+const OPTIONS_DISMISS_GUARD_MS: number = 1200;
+
+/* Persisted display/touch preferences. */
+const SETTINGS_PREFS_NAME: string = 'phigros_touch_options';
+const FRAME_RATE_PREF_KEY: string = 'requested_refresh_rate';
+const INPUT_INTERCEPT_PREF_KEY: string = 'input_intercept_wanted';
+const TOUCH_PREDICT_PREF_KEY: string = 'predict';
+const TOUCH_JITTER_PREF_KEY: string = 'jitter';
+const TOUCH_COALESCE_PREF_KEY: string = 'coalesce';
+const TOUCH_DUPE_RECOVER_PREF_KEY: string = 'dupeRecover';
+const TOUCH_TOOL_FILTER_PREF_KEY: string = 'toolFilter';
+const DEBUG_EXPANDED_PREF_KEY: string = 'debug_expanded';
+const FRAME_RATE_GEARS: number[] = [60, 90, 120, 144];
 
 /* Investigation switch: start with the detailed trace already on (see aboutToAppear). */
 const TRACE_ON_START: boolean = false;
@@ -106,11 +125,10 @@ const SHEET_PENDING_NONE: number = 0;
 const SHEET_PENDING_OPTIONS: number = 1;
 const SHEET_PENDING_AUTH: number = 2;
 
-/*
- * A frame the engine has been inside for this long is dead, not slow: healthy frames on this device
- * run 7-25 ms, so the margin is two orders of magnitude.
- */
+/* A generic frame this old is diagnostic-only: long loads are not proof of a dead engine. */
 const FRAME_STUCK_MS: number = 5000;
+/* Once the native stack proves explicit restart intent, keep this much grace before restarting. */
+const FRAME_RESTART_GRACE_MS: number = 3000;
 /*
  * Frames that must have completed before the watchdog is allowed to judge anything. A first frame that
  * spends a long time preparing assets is normal start-up, and so is a short run of fast frames followed
@@ -118,7 +136,6 @@ const FRAME_STUCK_MS: number = 5000;
  * 512 frames is roughly four seconds at 120 Hz (more at 60), i.e. "the game is really running now".
  */
 const FRAME_STUCK_ARM_FRAMES: number = 512;
-const FRAME_STUCK_RESTART_ENABLED: boolean = true;
 
 @Entry
 @Component
@@ -158,6 +175,8 @@ struct ProbePage {
   private keyboardSession: number = 0;
   private keyboardController: TextInputController = new TextInputController();
   @State keyboardVisible: boolean = false;
+  @State keyboardHeightVp: number = 0;
+  private mainWindow?: window.Window;
   @State keyboardText: string = '';
   @State keyboardHint: string = '';
   @State keyboardSecure: boolean = false;
@@ -166,12 +185,10 @@ struct ProbePage {
   private keyboardLength: number = 0;
 
   /*
-   * This title's in-game restart is a pure .NET/Unity restart: it asks the platform for nothing
-   * (verified on device - no Intent, no getLaunchIntentForPackage, no startActivity, no killProcess),
-   * it saves the whole PlayerPrefs store, reloads it inside one frame, and then that frame never
-   * returns - the engine blocks inside libunity waiting for a graphics device our host does not
-   * rebuild. There is no platform hook to implement, so the honest fix is to notice the dead frame
-   * and hand the player what Android hands them: a real restart of the application.
+   * Only an explicit restart may turn a blocked frame into an app restart. The native watchdog
+   * recognises the cloud-save "keep cloud save" flow by the live stack being blocked inside
+   * GameInformation.Awake -> AudioConfiguration.Reset after the scene was reloaded. Without that
+   * proof a long frame is logged and saved as an incident, never treated as a request to restart.
    */
   private pollFrameHealth(): void {
     if (this.restartInProgress || this.exitInProgress) return;
@@ -182,18 +199,33 @@ struct ProbePage {
       this.watchdogArmedLogged = true;
       hilog.info(0x0000, 'TransProbe', 'FRAME_WATCHDOG_ARMED frames=%{public}s', String(health.frames));
     }
-    if (health.stuckMs < FRAME_STUCK_MS) return;
     const serial = String(health.serial);
-    if (serial !== this.stuckLoggedSerial) {
+
+    if (health.explicitRestartStuck && health.stuckMs >= FRAME_RESTART_GRACE_MS && serial !== this.stuckLoggedSerial) {
       this.stuckLoggedSerial = serial;
-      hilog.warn(0x0000, 'TransProbe', 'FRAME_STUCK serial=%{public}s stuckMs=%{public}u frames=%{public}s restart=%{public}s',
-        serial, health.stuckMs, String(health.frames), FRAME_STUCK_RESTART_ENABLED ? 'on' : 'off');
+        hilog.warn(0x0000, 'TransProbe',
+          'FRAME_STUCK serial=%{public}s stuckMs=%{public}d frames=%{public}s restart=on reason=explicit_game_restart',
+          serial, health.stuckMs, String(health.frames));
+      saveIncident('FRAME_STUCK', Date.now());
+      this.restartInProgress = true;
+      hilog.warn(0x0000, 'TransProbe',
+        'FRAME_STUCK_RESTART serial=%{public}s stuckMs=%{public}d reason=DestroyMainForRestart',
+        serial, health.stuckMs);
+      this.restartFromGameIntent();
+      return;
+    }
+
+    /* A generic slow or stuck frame is recorded but never auto-restarted. */
+    if (health.stuckMs >= FRAME_STUCK_MS && serial !== this.stuckLoggedSerial) {
+      this.stuckLoggedSerial = serial;
+      hilog.warn(0x0000, 'TransProbe',
+        'FRAME_STUCK serial=%{public}s stuckMs=%{public}d frames=%{public}s restart=off reason=generic_stall',
+        serial, health.stuckMs, String(health.frames));
       saveIncident('FRAME_STUCK', Date.now());
     }
-    if (!FRAME_STUCK_RESTART_ENABLED) return;
-    this.restartInProgress = true;
-    hilog.warn(0x0000, 'TransProbe', 'FRAME_STUCK_RESTART serial=%{public}s stuckMs=%{public}u',
-      serial, health.stuckMs);
+  }
+
+  private restartFromGameIntent(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const info = context.abilityInfo;
     try {
@@ -269,6 +301,11 @@ struct ProbePage {
     // is allowed to write the flag here - but not while a previous dismissal is still settling, which
     // is exactly the window a quick double press lands in.
     if (this.sheetVisible && this.sheetClosingUntil <= Date.now()) {
+      if (!this.sheetIsAuth && Date.now() - this.openedAt < OPTIONS_DISMISS_GUARD_MS) {
+        hilog.info(0x0000, 'TransProbe', 'SHEET_DISMISS_BLOCKED reason=back kind=options ageMs=%{public}d',
+          Date.now() - this.openedAt);
+        return true;
+      }
       hilog.info(0x0000, 'TransProbe', 'SHEET close_by_back');
       this.wantSheet = SHEET_PENDING_NONE;
       this.sheetVisible = false;
@@ -332,8 +369,12 @@ struct ProbePage {
   @State inputInterceptActive: boolean = false;
   @State inputInterceptNote: string = '';
   @State showFps: boolean = false;
-  /* Result line shown to the right of the high-refresh button, so the outcome is visible next to it. */
-  @State frameRateNote: string = '当前请求 120Hz';
+  /* Available gears depend on the display capability; the chosen gear is persisted in Preferences. */
+  @State frameRateOptions: number[] = [60];
+  @State optHighRate: boolean = true;
+  @State frameRateGear: number = 60;
+  @State frameRateNote: string = '';
+  private settingsPreferences?: preferences.Preferences;
   @State logNote: string = '';
   @State savingLog: boolean = false;
   @State incidentAvailable: boolean = false;
@@ -352,8 +393,11 @@ struct ProbePage {
   }
 
   @State jniTrace: boolean = false;
+  /* Persisted so the debug section reopens in the same state on the next launch. */
+  @State debugExpanded: boolean = false;
   /*
-   * Touch shaping switches. v11 turns the three that touch the reported position back OFF by default.
+   * Touch shaping switches persist in SETTINGS_PREFS_NAME. The switches that change the reported
+   * position default OFF; the tool-input filter also defaults OFF.
    * A predicted position is a guess about where the finger will be: on a hold note that guess can sit
    * outside the note while the real finger is still on it, which the engine reads as the hold breaking.
    * Measured moves are the honest signal, so by default the engine now gets exactly what the panel
@@ -369,7 +413,6 @@ struct ProbePage {
   @State optCoalesce: boolean = true;
   @State optDupeRecover: boolean = true;
   @State optToolFilter: boolean = true;
-  @State optHighRate: boolean = true;
   private restartInProgress: boolean = false;
   /* Serial of the last stalled frame we already reported, so one stall logs once, not every poll. */
   private stuckLoggedSerial: string = '';
@@ -400,7 +443,19 @@ struct ProbePage {
   @State showApkLink: boolean = false;
   @State apkLink: string = '';
 
+  private pageActive: boolean = false;
   aboutToAppear(): void {
+    this.pageActive = true;
+    /*
+     * Do not let ArkUI offset or resize the whole page for the IME: the Unity surface must stay
+     * pinned to the window. Only our input bar moves above the keyboard, using keyboardHeightVp.
+     */
+    try {
+      this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
+    } catch (error) {
+      hilog.warn(0x0000, 'TransProbe', 'KEYBOARD_AVOID_MODE failed %{public}s', JSON.stringify(error));
+    }
+    this.observeKeyboardHeight();
     /*
      * Temporary: the trace has to be on before the engine seizes up, and the sheet cannot be opened
      * once it has, so the investigation build turns it on by itself. Flip this to false and the
@@ -411,8 +466,10 @@ struct ProbePage {
      * replaced - which the native half alone cannot distinguish. */
     hilog.info(0x0000, 'TransProbe', 'TOUCH_BUILD_ETS v12');
     this.jniTrace = TRACE_ON_START;
+    this.loadTouchPreferences();
     this.applyTouchOptions();
-    if (this.optHighRate) this.requestHighFrameRate();
+    this.loadFrameRateGear();
+    this.loadInputInterceptWanted();
     this.keyboardTimer = setInterval(() => this.pollKeyboard(), 32);
     this.resourcesReady = originalApkReady();
     if (!this.resourcesReady) {
@@ -446,11 +503,109 @@ struct ProbePage {
     };
   }
 
+  onPageShow(): void {
+    if (this.optHighRate) this.requestSelectedFrameRate();
+  }
+
   aboutToDisappear(): void {
+    this.pageActive = false;
+    if (this.mainWindow !== undefined) {
+      try {
+        this.mainWindow.off('keyboardHeightChange');
+      } catch (error) {
+        hilog.warn(0x0000, 'TransProbe', 'KEYBOARD_HEIGHT_UNBIND failed %{public}s', JSON.stringify(error));
+      }
+      try {
+        this.mainWindow.off('keyboardWillShow');
+        this.mainWindow.off('keyboardWillHide');
+      } catch (error) {
+        hilog.warn(0x0000, 'TransProbe', 'KEYBOARD_ANIMATION_UNBIND failed %{public}s', JSON.stringify(error));
+      }
+      this.mainWindow = undefined;
+    }
     if (this.keyboardTimer >= 0) clearInterval(this.keyboardTimer);
     this.nativeDialogController?.close();
     if (this.keyboardVisible) this.replyKeyboard(2);
     this.sdk.stop(); this.auth.stop(); this.account.stop();
+  }
+
+  private keyboardCurve(info: window.KeyboardInfo): Curve | ICurve {
+    const config = info.config;
+    if (config === undefined) return Curve.FastOutSlowIn;
+    const param = config.param;
+    if (config.curve === window.WindowAnimationCurve.LINEAR) return Curve.Linear;
+    if (config.curve === window.WindowAnimationCurve.CUBIC_BEZIER &&
+      param !== undefined && param.length >= 4) {
+      return curves.cubicBezierCurve(param[0], param[1], param[2], param[3]);
+    }
+    if (config.curve === window.WindowAnimationCurve.INTERPOLATION_SPRING &&
+      param !== undefined && param.length >= 4) {
+      return curves.interpolatingSpring(param[0], param[1], param[2], param[3]);
+    }
+    return Curve.FastOutSlowIn;
+  }
+
+  private animateKeyboardHeight(targetVp: number, durationMs: number, curve: Curve | ICurve): void {
+    if (Math.abs(this.keyboardHeightVp - targetVp) < 0.5) return;
+    const duration: number = durationMs > 0 ? durationMs : 250;
+    try {
+      this.getUIContext().animateTo({ duration: duration, curve: curve }, () => {
+        this.keyboardHeightVp = targetVp;
+      });
+    } catch (error) {
+      this.keyboardHeightVp = targetVp;
+      hilog.warn(0x0000, 'TransProbe', 'KEYBOARD_ANIMATION failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private observeKeyboardHeight(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      window.getLastWindow(context).then((win: window.Window) => {
+        if (!this.pageActive) return;
+        this.mainWindow = win;
+        /*
+         * The IME reports its final height only after it has already started moving. Start our bar's
+         * animation from the pre-show callback with the same target and duration, so it travels with
+         * the keyboard instead of snapping afterwards. Height-change remains the fallback for devices
+         * that do not provide the pre-show event.
+         */
+        try {
+          win.on('keyboardWillShow', (info: window.KeyboardInfo) => {
+            const duration = info.config !== undefined && info.config.duration !== undefined
+              ? info.config.duration : 250;
+            const curve = this.keyboardCurve(info);
+            hilog.info(0x0000, 'TransProbe',
+              'KEYBOARD_WILL_SHOW px=%{public}d duration=%{public}d curve=%{public}d param=%{public}s',
+              info.endRect.height, duration,
+              info.config !== undefined ? info.config.curve : -1,
+              info.config !== undefined && info.config.param !== undefined
+                ? JSON.stringify(info.config.param) : '[]');
+            this.animateKeyboardHeight(this.getUIContext().px2vp(info.endRect.height), duration, curve);
+          });
+          win.on('keyboardWillHide', (info: window.KeyboardInfo) => {
+            const duration = info.config !== undefined && info.config.duration !== undefined
+              ? info.config.duration : 250;
+            const curve = this.keyboardCurve(info);
+            hilog.info(0x0000, 'TransProbe', 'KEYBOARD_WILL_HIDE duration=%{public}d curve=%{public}d',
+              duration, info.config !== undefined ? info.config.curve : -1);
+            this.animateKeyboardHeight(0, duration, curve);
+          });
+        } catch (error) {
+          hilog.warn(0x0000, 'TransProbe', 'KEYBOARD_WILL_SYNC unavailable %{public}s', JSON.stringify(error));
+        }
+        win.on('keyboardHeightChange', (height: number) => {
+          const targetVp = this.getUIContext().px2vp(height);
+          hilog.info(0x0000, 'TransProbe', 'KEYBOARD_HEIGHT px=%{public}d vp=%{public}d',
+            height, targetVp);
+          this.animateKeyboardHeight(targetVp, 250, Curve.FastOutSlowIn);
+        });
+      }).catch((error: Error) => {
+        hilog.warn(0x0000, 'TransProbe', 'KEYBOARD_HEIGHT_BIND failed %{public}s', JSON.stringify(error));
+      });
+    } catch (error) {
+      hilog.warn(0x0000, 'TransProbe', 'KEYBOARD_HEIGHT_BIND failed %{public}s', JSON.stringify(error));
+    }
   }
 
   private async chooseOriginalApk(): Promise<void> {
@@ -676,6 +831,26 @@ struct ProbePage {
     }, SHEET_SETTLE_POLL_MS);
   }
 
+  /*
+   * Interactive dismissals now have to pass through here. Auth never dismisses on a backdrop tap;
+   * options ignore backdrop taps and Back for the first 1200 ms after opening. Everything else
+   * (close button, later backdrop/back, swipe) is still forwarded to the framework.
+   */
+  private onSheetWillDismiss(action: DismissSheetAction): void {
+    const ageMs: number = Date.now() - this.openedAt;
+    const authOutside: boolean = this.sheetIsAuth && action.reason === DismissReason.TOUCH_OUTSIDE;
+    const optionsGuard: boolean = !this.sheetIsAuth && ageMs < OPTIONS_DISMISS_GUARD_MS &&
+      (action.reason === DismissReason.TOUCH_OUTSIDE || action.reason === DismissReason.PRESS_BACK);
+    if (authOutside || optionsGuard) {
+      hilog.info(0x0000, 'TransProbe', 'SHEET_DISMISS_BLOCKED reason=%{public}d kind=%{public}s ageMs=%{public}d',
+        action.reason, this.sheetIsAuth ? 'auth' : 'options', ageMs);
+      return;
+    }
+    hilog.info(0x0000, 'TransProbe', 'SHEET_DISMISS_ALLOWED reason=%{public}d kind=%{public}s ageMs=%{public}d',
+      action.reason, this.sheetIsAuth ? 'auth' : 'options', ageMs);
+    action.dismiss();
+  }
+
   private openOptionsSheet(): void { this.requestSheet(false); }
 
   private openAuthSheet(): void { this.requestSheet(true); }
@@ -797,25 +972,20 @@ struct ProbePage {
      * interceptor, then never again: a denial turns the switch off inside toggleInputIntercept, so
      * this cannot turn into a permission prompt loop.
      */
+    if (this.interceptPermissionPending) return;
     if (!this.interceptPermissionSettled) {
-      this.interceptPermissionSettled = true;
       this.toggleInputIntercept(true);
       return;
     }
 
     const state = probe.startInputIntercept() as InputInterceptResult;
     this.inputInterceptActive = state.ok;
+    if (!state.ok) this.setInputInterceptWanted(false);
     if (!state.ok) this.inputInterceptNote = '启动失败，返回码 ' + state.result.toString();
     hilog.info(0x0000, 'TransInput', 'INTERCEPT_START ok=%{public}d result=%{public}d',
       state.ok ? 1 : 0, state.result);
   }
 
-  /*
-   * Asks the compositor for a 144 Hz range. The panel decides: 0 means it accepted the range, -2 means
-   * no surface yet (the request is remembered and applied on the next surface), anything else is the
-   * platform refusing it - in which case the previous rate stays and the note says so instead of
-   * pretending the switch worked.
-   */
   /*
    * Pushes the native touch switches. Called once at startup and on every toggle, so the sheet and the
    * engine's actual behaviour cannot drift apart. Each switch is read per event natively, so a change
@@ -829,53 +999,219 @@ struct ProbePage {
     probe.setTouchOption('toolFilter', this.optToolFilter);
   }
 
-  private requestHighFrameRate(): void {
+  /*
+   * Builds the offered gears from the display's hardware capability, not its current rate: a device in
+   * power-saving 60 Hz mode may still advertise 120/144 Hz here. The top supported gear is the default
+   * when there is no saved choice, and a saved choice that this display cannot reach falls back to it.
+   */
+  private loadFrameRateGear(): void {
+    let supported: number[] = [];
+    let maxRefreshRate: number = 0;
+    try {
+      const info = display.getDefaultDisplaySync();
+      const rates: number[] | undefined = info.supportedRefreshRates;
+      if (rates !== undefined) {
+        for (const rate of rates) {
+          const rounded = Math.round(rate);
+          if (rounded >= 24 && rounded <= 240) {
+            supported.push(rounded);
+            maxRefreshRate = Math.max(maxRefreshRate, rounded);
+          }
+        }
+      }
+      if (maxRefreshRate <= 0 && info.refreshRate > 0) maxRefreshRate = info.refreshRate;
+    } catch (error) {
+      hilog.warn(0x0000, 'TransProbe', 'FRAME_RATE_CAPABILITY failed %{public}s', JSON.stringify(error));
+    }
+    if (maxRefreshRate <= 0) maxRefreshRate = 60;
+
+    const options: number[] = [];
+    for (const hz of FRAME_RATE_GEARS) {
+      if (supported.includes(hz)) options.push(hz);
+    }
+    if (options.length === 0) options.push(Math.max(24, Math.min(240, Math.round(maxRefreshRate))));
+    this.frameRateOptions = options;
+
+    let saved: number = 0;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      saved = this.settingsPreferences.getSync(FRAME_RATE_PREF_KEY, 0) as number;
+    } catch (error) {
+      hilog.warn(0x0000, 'TransProbe', 'FRAME_RATE_PREF_LOAD failed %{public}s', JSON.stringify(error));
+    }
+
+    let gear: number = options[options.length - 1];
+    if (options.indexOf(saved) >= 0) gear = saved;
+    this.frameRateGear = gear;
+    hilog.info(0x0000, 'TransProbe', 'FRAME_RATE_GEARS max=%{public}d options=%{public}s selected=%{public}d',
+      maxRefreshRate, JSON.stringify(options), gear);
+  }
+
+  private persistFrameRateGear(hz: number): void {
+    try {
+      if (this.settingsPreferences === undefined) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      }
+      this.settingsPreferences.putSync(FRAME_RATE_PREF_KEY, hz);
+      this.settingsPreferences.flushSync();
+    } catch (error) {
+      hilog.error(0x0000, 'TransProbe', 'FRAME_RATE_PREF_SAVE failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private loadInputInterceptWanted(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (this.settingsPreferences === undefined) {
+        this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      }
+      this.inputInterceptWanted = this.readSwitch(this.settingsPreferences, INPUT_INTERCEPT_PREF_KEY, true);
+      hilog.info(0x0000, 'TransInput', 'INTERCEPT_PREF_LOAD wanted=%{public}d',
+        this.inputInterceptWanted ? 1 : 0);
+    } catch (error) {
+      hilog.warn(0x0000, 'TransInput', 'INTERCEPT_PREF_LOAD failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private setInputInterceptWanted(wanted: boolean): void {
+    if (this.inputInterceptWanted === wanted) return;
+    this.inputInterceptWanted = wanted;
+    try {
+      if (this.settingsPreferences === undefined) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      }
+      this.settingsPreferences.putSync(INPUT_INTERCEPT_PREF_KEY, wanted);
+      this.settingsPreferences.flushSync();
+    } catch (error) {
+      hilog.error(0x0000, 'TransInput', 'INTERCEPT_PREF_SAVE failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private readSwitch(store: preferences.Preferences, key: string, fallback: boolean): boolean {
+    const value = store.getSync(key, fallback);
+    return typeof value === 'boolean' ? value : fallback;
+  }
+
+  private loadTouchPreferences(): void {
+    try {
+      if (this.settingsPreferences === undefined) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      }
+      this.optHighRate = this.readSwitch(this.settingsPreferences, 'highRate', true);
+      this.optPredict = this.readSwitch(this.settingsPreferences, TOUCH_PREDICT_PREF_KEY, false);
+      this.optJitter = this.readSwitch(this.settingsPreferences, TOUCH_JITTER_PREF_KEY, false);
+      this.optCoalesce = this.readSwitch(this.settingsPreferences, TOUCH_COALESCE_PREF_KEY, true);
+      this.optDupeRecover = this.readSwitch(this.settingsPreferences, TOUCH_DUPE_RECOVER_PREF_KEY, true);
+      this.optToolFilter = this.readSwitch(this.settingsPreferences, TOUCH_TOOL_FILTER_PREF_KEY, true);
+      this.debugExpanded = this.readSwitch(this.settingsPreferences, DEBUG_EXPANDED_PREF_KEY, false);
+      hilog.info(0x0000, 'TransProbe',
+        'TOUCH_PREF_LOAD predict=%{public}d jitter=%{public}d coalesce=%{public}d dupe=%{public}d tool=%{public}d debug=%{public}d',
+        this.optPredict ? 1 : 0, this.optJitter ? 1 : 0, this.optCoalesce ? 1 : 0,
+        this.optDupeRecover ? 1 : 0, this.optToolFilter ? 1 : 0, this.debugExpanded ? 1 : 0);
+    } catch (error) {
+      hilog.warn(0x0000, 'TransProbe', 'TOUCH_PREF_LOAD failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private persistTouchPreferences(): void {
+    try {
+      if (this.settingsPreferences === undefined) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.settingsPreferences = preferences.getPreferencesSync(context, { name: SETTINGS_PREFS_NAME });
+      }
+      this.settingsPreferences.putSync('highRate', this.optHighRate);
+      this.settingsPreferences.putSync(TOUCH_PREDICT_PREF_KEY, this.optPredict);
+      this.settingsPreferences.putSync(TOUCH_JITTER_PREF_KEY, this.optJitter);
+      this.settingsPreferences.putSync(TOUCH_COALESCE_PREF_KEY, this.optCoalesce);
+      this.settingsPreferences.putSync(TOUCH_DUPE_RECOVER_PREF_KEY, this.optDupeRecover);
+      this.settingsPreferences.putSync(TOUCH_TOOL_FILTER_PREF_KEY, this.optToolFilter);
+      this.settingsPreferences.putSync(DEBUG_EXPANDED_PREF_KEY, this.debugExpanded);
+      this.settingsPreferences.flushSync();
+    } catch (error) {
+      hilog.error(0x0000, 'TransProbe', 'TOUCH_PREF_SAVE failed %{public}s', JSON.stringify(error));
+    }
+  }
+
+  private onTouchPreferenceChanged(): void {
+    this.applyTouchOptions();
+    this.persistTouchPreferences();
+  }
+
+  private toggleDebugExpanded(): void {
+    this.debugExpanded = !this.debugExpanded;
+    this.persistTouchPreferences();
+  }
+
+  /*
+   * Asks the compositor for the selected gear. 0 means it accepted the range, -2 means no surface yet
+   * (the request is remembered and applied on the next surface), anything else is the platform refusing
+   * it - in which case the previous rate stays and the note says so instead of pretending it worked.
+   */
+  private requestSelectedFrameRate(): void {
+    const hz: number = this.frameRateGear;
     let result: number = -1;
     try {
-      result = probe.requestFrameRate(144) as number;
+      result = probe.requestFrameRate(hz) as number;
     } catch (error) {
-      hilog.error(0x0000, 'TransProbe', 'FRAME_RATE_REQUEST hz=144 failed %{public}s', JSON.stringify(error));
+      hilog.error(0x0000, 'TransProbe', 'FRAME_RATE_REQUEST hz=%{public}d failed %{public}s', hz, JSON.stringify(error));
       this.frameRateNote = '申请失败（接口不可用）';
       return;
     }
-    hilog.info(0x0000, 'TransProbe', 'FRAME_RATE_REQUEST hz=144 result=%{public}d', result);
+    hilog.info(0x0000, 'TransProbe', 'FRAME_RATE_REQUEST hz=%{public}d result=%{public}d', hz, result);
     if (result === 0) {
-      this.frameRateNote = '已申请 144Hz';
+      this.frameRateNote = '当前请求 ' + hz.toString() + 'Hz';
     } else if (result === -2) {
-      this.frameRateNote = '已记录，画面就绪后生效';
+      this.frameRateNote = hz.toString() + 'Hz 已记录，画面就绪后生效';
     } else {
-      this.frameRateNote = '系统不接受 144Hz（' + result + '）';
+      this.frameRateNote = '系统不接受 ' + hz.toString() + 'Hz（' + result.toString() + '）';
     }
+  }
+
+  private selectFrameRateGear(hz: number): void {
+    if (this.frameRateOptions.indexOf(hz) < 0) return;
+    this.frameRateGear = hz;
+    this.persistFrameRateGear(hz);
+    this.requestSelectedFrameRate();
   }
 
   /*
    * The switch records intent only; applyInputIntercept() decides whether the interceptor may
    * actually be installed right now.
    */
+  private interceptPermissionPending: boolean = false;
   private async toggleInputIntercept(on: boolean): Promise<void> {
     if (!on) {
-      this.inputInterceptWanted = false;
+      this.setInputInterceptWanted(false);
       this.inputInterceptNote = '';
       this.applyInputIntercept();
       return;
     }
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.interceptPermissionPending = true;
       const permissions: Array<Permissions> = ['ohos.permission.INTERCEPT_INPUT_EVENT'];
       const outcome = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(context, permissions);
       const granted: boolean = outcome.authResults.length > 0 && outcome.authResults[0] === 0;
       if (!granted) {
-        this.inputInterceptWanted = false;
+        this.setInputInterceptWanted(false);
         this.inputInterceptNote = '未授予权限，无法独占触屏。';
         hilog.warn(0x0000, 'TransInput', 'INTERCEPT_PERMISSION_DENIED');
         return;
       }
-      this.inputInterceptWanted = true;
+      this.interceptPermissionPending = false;
+      this.interceptPermissionSettled = true;
+      this.setInputInterceptWanted(true);
       this.applyInputIntercept();
     } catch (error) {
-      this.inputInterceptWanted = false;
+      this.setInputInterceptWanted(false);
       this.inputInterceptNote = '启动异常：' + JSON.stringify(error);
       hilog.error(0x0000, 'TransInput', 'INTERCEPT_THREW %{public}s', JSON.stringify(error));
+    } finally {
+      this.interceptPermissionPending = false;
     }
   }
 
@@ -935,8 +1271,8 @@ struct ProbePage {
    */
   @Builder
   OptionsSheetContent() {
-    /* The panel is a full-height side sheet, so the list owns the whole body height and scrolls
-     * inside it: every option keeps its one-line explanation and nothing is clipped. */
+    /* The options keep a fixed-height centered sheet; the list owns the body and scrolls inside
+     * it so every option keeps its explanation and nothing is clipped. */
     Scroll() {
       Column({ space: 10 }) {
         Text('触控').fontSize(13).fontColor('#7C8798').width('100%')
@@ -944,7 +1280,7 @@ struct ProbePage {
       Row() {
         Column({ space: 4 }) {
           Text('独占触屏').fontSize(16).fontColor('#E5EAF1')
-          Text('开启后系统触摸将由游戏画面独占，类似引导式访问，能够避免一些断触。')
+          Text('开启后系统触摸将由游戏画面独占，类似引导式访问，能够避免部分设备的一些断触。')
             .fontSize(12).fontColor('#A9B2C0')
         }
         .alignItems(HorizontalAlign.Start)
@@ -960,102 +1296,22 @@ struct ProbePage {
         Text(this.inputInterceptNote).fontSize(12).fontColor('#A9B2C0').width('100%')
       }
 
-      Text('触控优化').fontSize(13).fontColor('#7C8798').width('100%').margin({ top: 8 })
-
       Row() {
         Column({ space: 4 }) {
-          Text('触摸预测补偿').fontSize(16).fontColor('#E5EAF1')
-          Text('按手指最近的速度把落点推算到下一帧，最多补 6 px。v11 起默认关闭：推算会把落点推到手指前面，长条上容易判成脱手。')
-            .fontSize(12).fontColor('#A9B2C0')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.optPredict })
-          .onChange((isOn: boolean) => { this.optPredict = isOn; this.applyTouchOptions(); })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Row() {
-        Column({ space: 4 }) {
-          Text('抖动抑制').fontSize(16).fontColor('#E5EAF1')
-          Text('手指按住不动时面板仍会报亚像素漂移，小于约 1.2 px 的移动直接丢掉。v11 起默认关闭：慢滑时会把“在动”变成“没动”。')
-            .fontSize(12).fontColor('#A9B2C0')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.optJitter })
-          .onChange((isOn: boolean) => { this.optJitter = isOn; this.applyTouchOptions(); })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Row() {
-        Column({ space: 4 }) {
-          Text('移动事件合并').fontSize(16).fontColor('#E5EAF1')
-          Text('在 4 ms 内合并各指的移动，使用每根手指的最新坐标。落指和抬指仍按原顺序发送。')
-            .fontSize(12).fontColor('#A9B2C0')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.optCoalesce })
-          .onChange((isOn: boolean) => { this.optCoalesce = isOn; this.applyTouchOptions(); })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Row() {
-        Column({ space: 4 }) {
-          Text('非手指输入过滤').fontSize(16).fontColor('#E5EAF1')
-          Text('笔、手掌、指关节这类工具的触点不进引擎，避免留下按住不放的幽灵触点。')
+          Text('输入来源过滤').fontSize(16).fontColor('#E5EAF1')
+          Text('过滤笔、手掌、指关节这类工具的触点，避免留下按住不放的幽灵触点。')
             .fontSize(12).fontColor('#A9B2C0')
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.optToolFilter })
-          .onChange((isOn: boolean) => { this.optToolFilter = isOn; this.applyTouchOptions(); })
+          .onChange((isOn: boolean) => { this.optToolFilter = isOn; this.onTouchPreferenceChanged(); })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      Row() {
-        Column({ space: 4 }) {
-          Text('同 id 抢占自愈').fontSize(16).fontColor('#E5EAF1')
-          Text('抬指事件丢失、同一个 id 被新手指复用时，先补一次抬起注入，再把新手指定为按下。')
-            .fontSize(12).fontColor('#A9B2C0')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.optDupeRecover })
-          .onChange((isOn: boolean) => { this.optDupeRecover = isOn; this.applyTouchOptions(); })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Row() {
-        Column({ space: 4 }) {
-          Text('自动申请 144Hz').fontSize(16).fontColor('#E5EAF1')
-          Text('每次进入游戏自动向合成器申请最高刷新率；面板不支持时由系统钳制回上限。')
-            .fontSize(12).fontColor('#A9B2C0')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.optHighRate })
-          .onChange((isOn: boolean) => {
-            this.optHighRate = isOn;
-            if (isOn) this.requestHighFrameRate();
-          })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Text('显示').fontSize(13).fontColor('#7C8798').width('100%').margin({ top: 8 })
+      Text('显示').fontSize(13).fontColor('#7C8798').width('100%').margin({ top: 16 })
 
       Row() {
         Text('显示帧率').fontSize(16).fontColor('#E5EAF1').layoutWeight(1)
@@ -1065,20 +1321,53 @@ struct ProbePage {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      Row({ space: 12 }) {
-        Button('申请最大 144Hz')
-          .fontSize(14).height(36)
-          .onClick(() => { this.requestHighFrameRate(); })
-        Text(this.frameRateNote).fontSize(12).fontColor('#A9B2C0').layoutWeight(1)
+      Column({ space: 8 }) {
+        Row() {
+          Text('启动时自动申请所选刷新率').fontSize(14).fontColor('#E5EAF1').layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.optHighRate })
+            .onChange((on: boolean) => {
+              this.optHighRate = on;
+              this.persistTouchPreferences();
+              if (on) this.requestSelectedFrameRate();
+            })
+        }.width('100%')
+        Row({ space: 8 }) {
+          ForEach(this.frameRateOptions, (hz: number) => {
+            Button(hz.toString() + 'Hz')
+              .fontSize(13)
+              .fontColor(this.frameRateGear === hz ? '#FFFFFF' : '#C6D0DD')
+              .height(36)
+              .padding({ left: 0, right: 0 })
+              .layoutWeight(1)
+              .backgroundColor(this.frameRateGear === hz ? '#0A59F7' : '#303A46')
+              .onClick(() => { this.selectFrameRateGear(hz); })
+          }, (hz: number) => hz.toString())
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        Text(this.frameRateNote).fontSize(12).fontColor('#A9B2C0').width('100%')
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Text('调试').fontSize(13).fontColor('#7C8798').width('100%').margin({ top: 8 })
+      .alignItems(HorizontalAlign.Start)
 
       Row() {
+        Text('调试与日志').fontSize(13).fontColor('#7C8798')
+        Path()
+          .width(18).height(18)
+          .commands(this.debugExpanded ? 'M2 12 L9 5 L16 12' : 'M2 5 L9 12 L16 5')
+          .fill(Color.Transparent)
+          .stroke('#7C8798')
+          .strokeWidth(2)
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.SpaceBetween)
+      .margin({ top: 16 })
+      .onClick(() => { this.toggleDebugExpanded(); })
+
+      if (this.debugExpanded) {
+      Row() {
         Column({ space: 4 }) {
-          Text('详细日志').fontSize(16).fontColor('#E5EAF1')
+          Text('详细日志记录').fontSize(16).fontColor('#E5EAF1')
           Text('逐条记录所有框架调用和每帧渲染的进入/返回，日志量很大，仅短时开启。')
             .fontSize(12).fontColor('#A9B2C0')
         }
@@ -1097,7 +1386,7 @@ struct ProbePage {
 
       Text('自动保留运行日志和最近一次崩溃或卡死日志，各最多 5 MiB。清空会同时删除两者。')
         .fontSize(12).fontColor('#A9B2C0').width('100%')
-      Row({ space: 8 }) {
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
         Button('导出日志').fontSize(13).height(36)
           .onClick(() => { this.saveLogs(false); })
         Button('导出异常日志').fontSize(13).height(36).enabled(this.incidentAvailable)
@@ -1110,12 +1399,75 @@ struct ProbePage {
       }.width('100%').enabled(!this.savingLog)
       Text(this.savingLog ? '正在导出…' : this.logNote || (this.incidentAvailable ? '已自动保存最近一次异常日志' : '暂无异常日志'))
         .fontSize(12).fontColor('#A9B2C0').width('100%')
+
+      }
+      Text('触控优化 · 自动保存').fontSize(13).fontColor('#7C8798').width('100%')
+      Row() {
+        Column({ space: 4 }) {
+          Text('触摸预测补偿').fontSize(16).fontColor('#E5EAF1')
+          Text('按手指速度推算下一帧手指位置，最多补 6 px。推算会把落点推到手指前面，长条上容易判成脱手，默认关闭。')
+            .fontSize(12).fontColor('#A9B2C0')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.optPredict })
+          .onChange((isOn: boolean) => { this.optPredict = isOn; this.onTouchPreferenceChanged(); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row() {
+        Column({ space: 4 }) {
+          Text('抖动抑制').fontSize(16).fontColor('#E5EAF1')
+          Text('能减少静止时无意义的微抖动，但慢速滑动时连续几次很小的位移也可能都被吞掉。')
+            .fontSize(12).fontColor('#A9B2C0')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.optJitter })
+          .onChange((isOn: boolean) => { this.optJitter = isOn; this.onTouchPreferenceChanged(); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row() {
+        Column({ space: 4 }) {
+          Text('移动事件合并').fontSize(16).fontColor('#E5EAF1')
+          Text('在 4 ms 内合并各指的移动，使用每根手指的最新坐标。落指和抬指仍按原顺序发送。')
+            .fontSize(12).fontColor('#A9B2C0')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.optCoalesce })
+          .onChange((isOn: boolean) => { this.optCoalesce = isOn; this.onTouchPreferenceChanged(); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row() {
+        Column({ space: 4 }) {
+          Text('同 id 抢占自愈').fontSize(16).fontColor('#E5EAF1')
+          Text('抬指事件丢失、同一个 id 被新手指复用时，先补一次抬起注入，再把新手指定为按下。')
+            .fontSize(12).fontColor('#A9B2C0')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.optDupeRecover })
+          .onChange((isOn: boolean) => { this.optDupeRecover = isOn; this.onTouchPreferenceChanged(); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .padding({ left: 20, right: 20, top: 4, bottom: 24 })
     }
     .width('100%')
-    .height('100%')
+    .constraintSize({ maxHeight: 600 })
+    .align(Alignment.TopStart)
     .scrollBar(BarState.Auto)
     .edgeEffect(EdgeEffect.Spring)
   }
@@ -1190,6 +1542,8 @@ struct ProbePage {
         }
         .width('100%')
         .height('100%')
+        /* The page stays fixed under the IME; only this layer moves above the keyboard. */
+        .padding({ bottom: this.keyboardHeightVp })
         /* Fades the whole bar in and out with the IME instead of popping it onto the screen. */
         .transition(TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut }))
       }
@@ -1245,24 +1599,27 @@ struct ProbePage {
      */
     .bindSheet($$this.sheetVisible, this.ActiveSheetContent(), {
       /*
-       * Side sheet: the card docks to the right edge of the window at full height instead of sitting
-       * in the middle, so the game stays visible on the left while the player reads the options. A
-       * side sheet only supports the full-screen height, which is exactly what the list wants.
+       * Centered sheet: options, TapTap login and TapTap verification all share this panel. CENTER
+       * is preferred; narrow windows may choose a supported fallback style instead.
        */
-      preferType: SheetType.SIDE,
+      preferType: SheetType.CENTER,
       showClose: true,
       dragBar: false,
-      height: SheetSize.LARGE,
-      width: '44%',
-      title: { title: this.sheetTitle, subtitle: this.sheetSubtitle }
+      /* Both cards follow their live content; the options Scroll caps its own height at 66%. */
+      height: SheetSize.FIT_CONTENT,
+      width: '38%',
+      title: { title: this.sheetTitle, subtitle: this.sheetSubtitle },
       /*
-       * No shouldDismiss / onWillDismiss on purpose. Those hooks hand the dismissal to the page at the
-       * moment the gesture crosses the threshold, and continuing it requires calling dismiss(), which
-       * the framework runs as a programmatic close from the sheet's settled position - the card jumps
-       * back to the centre and replays the animation instead of following the finger. Without the
-       * hooks the framework owns the whole gesture-driven transition, and the page learns about the
-       * close from the bound flag being written back (see onSheetVisibilityChanged).
+       * Interactive dismissals go through this hook so backdrop taps can be rejected for auth, and
+       * backdrop taps/Back can be rejected during the options sheet's opening guard. Allowed
+       * dismissals still call dismiss(). Pairing that with an empty spring-back hook suppresses the
+       * default rebound before SLIDE_DOWN dismiss, so a downward drag continues from the release
+       * position instead of jumping back up and replaying the close animation.
        */
+      onWillDismiss: (action: DismissSheetAction): void => { this.onSheetWillDismiss(action); },
+      onWillSpringBackWhenDismiss: (_action: SpringBackAction): void => {
+        // Deliberately do not call springBack(): SLIDE_DOWN is always allowed to dismiss.
+      }
     })
   }
 }

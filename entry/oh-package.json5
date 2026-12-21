@@ -1,7 +1,7 @@
 {
   "name": "entry",
   "version": "4.2.0",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "description": "Android Unity player compatibility host for HarmonyOS",
   "dependencies": {}
 }

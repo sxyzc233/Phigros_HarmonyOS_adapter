@@ -23,6 +23,7 @@ target_link_libraries(transprobe PUBLIC
     libEGL.so
     libnative_window.so
     libohaudio.so
+    libqos.so
     libohinput.so
     libnative_image.so
 )

@@ -35,3 +35,6 @@ std::vector<ReaDialogResult> ReaTakeDialogResults();
 extern "C" void ReaDisplayFrame(uint64_t timestamp,uint64_t targetTimestamp);
 extern "C" double ReaDisplayRefreshRate();
 extern "C" int64_t ReaNextFrameDelayNs(int64_t minimumDelayNs);
+
+extern "C" double ReaCallbackHz();
+extern "C" int ReaTargetHz();
